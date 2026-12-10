@@ -110,6 +110,27 @@ ALTER TABLE os_matches
 
 CREATE INDEX IF NOT EXISTS os_matches_source_idx ON os_matches (source);
 
+-- Ausgaben der NSE-Skripte (http-title, smb-protocols, snmp-info, ...).
+--
+-- Port-Skripte haengen an ihrem Port, Host-Skripte (z. B. SMB) bekommen
+-- port = 0 und das Protokoll des Laufs, in dem sie entstanden sind.
+--
+-- Anders als ports beschreibt diese Tabelle nur den aktuellen Zustand: was
+-- ein Lauf bei einem erfolgreich gescannten Host nicht mehr findet, wird
+-- geloescht. Deshalb braucht nmapuser hier auch DELETE.
+CREATE TABLE IF NOT EXISTS script_results (
+    device_id  INTEGER   NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    port       INTEGER   NOT NULL,
+    protocol   TEXT      NOT NULL,
+    script_id  TEXT      NOT NULL,
+    output     TEXT      NOT NULL DEFAULT '',
+    first_seen TIMESTAMP NOT NULL,
+    last_seen  TIMESTAMP NOT NULL,
+    PRIMARY KEY (device_id, port, protocol, script_id)
+);
+
+CREATE INDEX IF NOT EXISTS script_results_script_idx ON script_results (script_id);
+
 -- Lauf-Protokoll des Deep Scans.
 --
 -- Ein ausgefallener 15-Minuten-Job faellt schnell auf, ein naechtlicher nicht.
@@ -134,6 +155,8 @@ CREATE TABLE IF NOT EXISTS deep_scan_runs (
 GRANT SELECT, INSERT, UPDATE
     ON devices, ip_addresses, nmap_history, ports, os_matches, deep_scan_runs
     TO nmapuser;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON script_results TO nmapuser;
 
 GRANT USAGE, SELECT ON SEQUENCE
     devices_id_seq, ip_addresses_id_seq, deep_scan_runs_id_seq
