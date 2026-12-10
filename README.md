@@ -132,6 +132,18 @@ FritzBox-verwalteten Netzen ist nicht nötig.
 Datenbank und übergibt genau diese an `nmap`. Damit entfallen die rund 200
 toten Adressen eines /24.
 
+Pro Lauf scannt es zweimal:
+
+* **TCP** — Top-1000-Ports mit Versions- und OS-Erkennung, dazu NSE-Skripte
+  für Web-Oberflächen (`http-title`, `http-server-header`) und SMB
+  (`smb-protocols`, `smb2-security-mode`).
+* **UDP** — nur die Top-20-Ports, dazu `snmp-info` und `upnp-info`. UDP ist
+  langsam, weil geschlossene Ports nur per ICMP antworten und der Kernel diese
+  Antworten drosselt; mehr als eine Handvoll Ports ist nicht praktikabel.
+
+Die TCP-Ergebnisse werden vor dem UDP-Lauf gespeichert. Scheitert UDP, bleibt
+die Hauptarbeit erhalten; der Lauf gilt trotzdem als fehlgeschlagen.
+
 ### Konfiguration
 
 Am Anfang von `nmap_deep_scan.py`:
@@ -142,7 +154,10 @@ Am Anfang von `nmap_deep_scan.py`:
 | `EXCLUDE_HOSTS`        | Einzelne IPs überspringen                                 |
 | `TARGET_MAX_AGE_HOURS` | Wie weit zurück ein Host online gewesen sein darf         |
 | `EXCLUDE_PORTS`        | Ports, die der Version-Scan nicht anfasst                 |
-| `NMAP_OPTS`            | Die nmap-Aufrufparameter                                  |
+| `TCP_SCRIPTS`          | NSE-Skripte im TCP-Lauf                                   |
+| `UDP_SCRIPTS`          | NSE-Skripte im UDP-Lauf                                   |
+| `NMAP_OPTS`            | Die nmap-Aufrufparameter des TCP-Laufs                    |
+| `UDP_OPTS`             | Die nmap-Aufrufparameter des UDP-Laufs                    |
 
 `EXCLUDE_PORTS` steht standardmäßig auf `9100`. Netzwerkdrucker antworten auf
 Banner-Probes an diesem RAW/JetDirect-Port gern mit einer ausgedruckten Seite
@@ -155,7 +170,23 @@ Zeichensalat.
 heute offen ist und gestern nicht, ist die eigentlich interessante Information.
 Ports, die bei einem erfolgreich gescannten Host nicht mehr offen sind, werden
 auf `state = 'closed'` gesetzt statt gelöscht. Hosts, die beim Lauf offline
-waren, bleiben unangetastet.
+waren, bleiben unangetastet. TCP und UDP werden dabei getrennt behandelt: ein
+Host, der nur im TCP-Lauf antwortete, behält seine UDP-Ports.
+
+Gespeichert werden nur Ports im Zustand `open`. `open|filtered` bleibt
+bewusst draußen — bei UDP heißt das nur „keine Antwort erhalten" und trifft
+auf fast jeden Port zu.
+
+**NSE-Ergebnisse** landen in `script_results`: Seitentitel und Server-Header
+von Web-Oberflächen, SMB-Dialekte (findet SMBv1) und Signing-Modus,
+SNMP-Systeminformationen bei Community `public`, UPnP-Angaben. Port-Skripte
+hängen an ihrem Port, Host-Skripte wie die SMB-Prüfungen bekommen `port = 0`.
+Anders als `ports` beschreibt diese Tabelle nur den aktuellen Zustand: was ein
+Lauf bei einem erfolgreich gescannten Host nicht mehr findet, wird gelöscht.
+Ein abgeschaltetes SMBv1 soll aus der Auswertung verschwinden, nicht als
+veralteter Eintrag weiterleben. Fehlermeldungen von Skripten und der
+Roh-Fingerprint unbekannter Dienste (`fingerprint-strings`) werden nicht
+gespeichert.
 
 **Das Betriebssystem** landet in `os_matches`, mit zwei möglichen Herkünften:
 
@@ -202,7 +233,7 @@ FRITZ_PASSWORD='fritzbox-passwort'
 
 Beide Skripte brauchen Root. `nmap_scan.py` benötigt es für die
 ARP/MAC-Erkennung im lokalen Netz, die ICMP-Echo-Pings (`-PE`) und die SYN-Pings (`-PS`), der Deep Scan
-für `-sS` und `-O`. Das sind Raw-Socket-Operationen; ohne Root fällt `nmap`
+für `-sS`, `-sU` und `-O`. Das sind Raw-Socket-Operationen; ohne Root fällt `nmap`
 still auf einen TCP-Connect-Scan ohne MAC- und OS-Erkennung zurück.
 
 ```

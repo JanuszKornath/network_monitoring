@@ -7,11 +7,18 @@ und scannt nur die Hosts, die zuletzt online waren -- dafuer mit Port-,
 Service- und OS-Erkennung. Das spart die ~200 toten IPs pro /24 und macht den
 teuren Scan ueberhaupt erst praktikabel.
 
-Laufzeit-Groessenordnung: ~40 aktive Hosts, Top-1000-Ports, -sV -O
-=> 5 bis 15 Minuten. Gehoert in einen naechtlichen Cron-Job, nicht in den
-15-Minuten-Takt.
+Zwei nmap-Laeufe pro Deep Scan:
 
-Braucht Root (-sS und -O sind Raw-Socket-Operationen).
+* TCP: Top-1000-Ports, -sV -O, dazu NSE-Skripte fuer Web-Oberflaechen
+  (Seitentitel, Server-Header) und SMB (Protokollversionen, Signing).
+* UDP: nur die Top-20-Ports, dazu SNMP- und UPnP-Abfragen. UDP ist langsam,
+  weil geschlossene Ports nur per ICMP antworten und der Kernel diese
+  Antworten drosselt -- mehr als eine Handvoll Ports ist nicht praktikabel.
+
+Laufzeit-Groessenordnung: ~40 aktive Hosts => 5 bis 15 Minuten. Gehoert in
+einen naechtlichen Cron-Job, nicht in den 15-Minuten-Takt.
+
+Braucht Root (-sS, -sU und -O sind Raw-Socket-Operationen).
 """
 
 import ipaddress
@@ -49,6 +56,22 @@ TARGET_MAX_AGE_HOURS = 24
 # Zeichensalat aus. Der Port wird dadurch auch nicht als offen erfasst.
 EXCLUDE_PORTS = "9100"
 
+# NSE-Skripte im TCP-Lauf. Sie laufen nur auf Ports, zu denen sie passen
+# (http-* auf erkannten Web-Diensten, smb* nur bei offenem 445) und kosten
+# deshalb kaum Laufzeit.
+TCP_SCRIPTS = ",".join([
+    "http-title",           # Seitentitel: welche Web-Oberflaeche laeuft hier?
+    "http-server-header",   # Server-Header, auch wenn -sV nichts erkennt
+    "smb-protocols",        # unterstuetzte SMB-Dialekte, findet SMBv1
+    "smb2-security-mode",   # Message Signing: aus, optional oder erzwungen
+])
+
+# NSE-Skripte im UDP-Lauf.
+UDP_SCRIPTS = ",".join([
+    "snmp-info",            # antwortet SNMP auf die Community 'public'?
+    "upnp-info",            # UPnP-Geraete und was sie ueber sich verraten
+])
+
 NMAP_OPTS = [
     "-sS",                      # SYN-Scan
     "-sV",                      # Service-/Versionserkennung
@@ -60,11 +83,26 @@ NMAP_OPTS = [
     "--max-retries", "2",
     "--host-timeout", "300s",
     "--exclude-ports", EXCLUDE_PORTS,
+    "--script", TCP_SCRIPTS,
     "-oX", "-",
 ]
 
-# Nur diese Port-Zustaende werden gespeichert.
-INTERESTING_STATES = ("open", "open|filtered")
+UDP_OPTS = [
+    "-sU",                      # UDP-Scan
+    "-sV",                      # Service-Probes machen aus 'open|filtered'
+    "--version-intensity", "0",  #   oft ein eindeutiges 'open'
+    "--top-ports", "20",
+    "-T4",
+    "--max-retries", "1",
+    "--host-timeout", "180s",
+    "--script", UDP_SCRIPTS,
+    "-oX", "-",
+]
+
+# Nur offene Ports werden gespeichert. 'open|filtered' bewusst nicht: bei UDP
+# heisst das nur "keine Antwort erhalten" und trifft auf fast jeden Port zu --
+# die Tabelle waere voller Phantom-Ports.
+INTERESTING_STATES = ("open",)
 
 
 def fetch_targets(cur, cutoff):
@@ -98,9 +136,9 @@ def fetch_targets(cur, cutoff):
     return targets
 
 
-def run_nmap(targets):
+def run_nmap(targets, opts):
     """Scannt alle Ziele in einem Lauf und liefert das XML-Root-Element."""
-    cmd = ["nmap"] + NMAP_OPTS + sorted(targets)
+    cmd = ["nmap"] + opts + sorted(targets)
     result = subprocess.run(cmd, capture_output=True, text=True, check=True)
     return ET.fromstring(result.stdout)
 
@@ -297,23 +335,150 @@ def upsert_os_from_services(cur, device_id, host_elem, seen_time):
     return True
 
 
-def close_stale_ports(cur, device_ids, run_start):
-    """Ports, die bei einem erfolgreich gescannten Host diesmal nicht mehr
-    offen waren, auf 'closed' setzen. Ohne diesen Schritt wuerde die Tabelle
-    nur wachsen und laengst geschlossene Ports ewig als offen anzeigen."""
+def upsert_script(cur, device_id, port, protocol, script_elem, seen_time):
+    """Speichert die Ausgabe eines NSE-Skripts.
+
+    Host-Skripte (SMB) haben keinen eigenen Port und werden mit port = 0
+    unter dem Protokoll des Laufs abgelegt, in dem sie entstanden sind.
+    Fehlermeldungen von Skripten sind kein Befund und werden verworfen.
+    """
+    script_id = _attr(script_elem, "id")
+    output = _attr(script_elem, "output").strip()
+    if not script_id or not output or output.startswith("ERROR"):
+        return False
+    # Kein Skript, sondern der Roh-Fingerprint, den -sV bei unbekannten
+    # Diensten anhaengt: lang, unlesbar, ohne Aussage.
+    if script_id == "fingerprint-strings":
+        return False
+
+    cur.execute(
+        """
+        INSERT INTO script_results (device_id, port, protocol, script_id,
+                                    output, first_seen, last_seen)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (device_id, port, protocol, script_id) DO UPDATE
+        SET output    = EXCLUDED.output,
+            last_seen = EXCLUDED.last_seen;
+        """,
+        (device_id, port, protocol, script_id, output, seen_time, seen_time),
+    )
+    return True
+
+
+def store_scripts(cur, device_id, host_elem, protocol, seen_time):
+    """Speichert Port- und Host-Skripte eines Hosts. Liefert die Anzahl."""
+    count = 0
+
+    ports_elem = host_elem.find("ports")
+    if ports_elem is not None:
+        for port_elem in ports_elem.findall("port"):
+            state_elem = port_elem.find("state")
+            if _attr(state_elem, "state") not in INTERESTING_STATES:
+                continue
+            port = int(port_elem.get("portid"))
+            for script_elem in port_elem.findall("script"):
+                if upsert_script(cur, device_id, port, protocol,
+                                 script_elem, seen_time):
+                    count += 1
+
+    hostscript = host_elem.find("hostscript")
+    if hostscript is not None:
+        for script_elem in hostscript.findall("script"):
+            if upsert_script(cur, device_id, 0, protocol,
+                             script_elem, seen_time):
+                count += 1
+
+    return count
+
+
+def close_stale(cur, device_ids, protocol, run_start):
+    """Raeumt bei erfolgreich gescannten Hosts auf, was dieser Lauf nicht
+    mehr gesehen hat -- getrennt nach Protokoll, damit ein Host, der nur im
+    TCP-Lauf antwortete, nicht seine UDP-Ports verliert.
+
+    Ports werden auf 'closed' gesetzt statt geloescht: ihre Historie
+    (first_seen) bleibt auswertbar. Skript-Ergebnisse dagegen beschreiben nur
+    den aktuellen Zustand und werden entfernt -- ein abgeschaltetes SMBv1 soll
+    aus der Auswertung verschwinden, nicht als 'veraltet' weiterleben.
+    """
     if not device_ids:
-        return 0
+        return 0, 0
+
     cur.execute(
         """
         UPDATE ports
         SET state = 'closed'
         WHERE device_id = ANY(%s)
+          AND protocol = %s
           AND last_seen < %s
           AND state <> 'closed';
         """,
-        (list(device_ids), run_start),
+        (list(device_ids), protocol, run_start),
     )
-    return cur.rowcount
+    closed = cur.rowcount
+
+    cur.execute(
+        """
+        DELETE FROM script_results
+        WHERE device_id = ANY(%s)
+          AND protocol = %s
+          AND last_seen < %s;
+        """,
+        (list(device_ids), protocol, run_start),
+    )
+    return closed, cur.rowcount
+
+
+def process_scan(cur, root, targets, protocol, run_start, with_os):
+    """Wertet das XML eines nmap-Laufs aus und schreibt es in die DB."""
+    stats = {"devices": set(), "ports": 0, "scripts": 0,
+             "fingerprint": 0, "banner_os": 0}
+
+    for host in root.findall("host"):
+        status = host.find("status")
+        if status is None or status.get("state") != "up":
+            continue
+
+        ipv4 = host.find("address[@addrtype='ipv4']")
+        if ipv4 is None:
+            continue
+
+        device_id = targets.get(ipv4.get("addr"))
+        if device_id is None:
+            continue
+
+        stats["devices"].add(device_id)
+
+        ports_elem = host.find("ports")
+        if ports_elem is not None:
+            for port_elem in ports_elem.findall("port"):
+                if upsert_port(cur, device_id, port_elem, run_start):
+                    stats["ports"] += 1
+
+        stats["scripts"] += store_scripts(cur, device_id, host,
+                                          protocol, run_start)
+
+        if with_os:
+            if upsert_os_fingerprint(cur, device_id, host, run_start):
+                stats["fingerprint"] += 1
+            elif upsert_os_from_services(cur, device_id, host, run_start):
+                stats["banner_os"] += 1
+
+    stats["closed"], stats["removed"] = close_stale(
+        cur, stats["devices"], protocol, run_start)
+    return stats
+
+
+def scan_or_exit(targets, opts, label):
+    """Fuehrt einen nmap-Lauf aus; bei Fehlern Abbruch mit Exit-Code 1."""
+    try:
+        return run_nmap(targets, opts)
+    except subprocess.CalledProcessError as e:
+        print(f"nmap ({label}) fehlgeschlagen: {e.stderr}", file=sys.stderr)
+        sys.exit(1)
+    except ET.ParseError as e:
+        print(f"Ungueltige nmap-Ausgabe ({label}): {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 def mark_run_aborted(conn, run_id):
@@ -370,47 +535,24 @@ def run_deep_scan():
         print(f"Deep Scan gestartet um (UTC): {run_start}")
         print(f"{len(targets)} Ziele aus der Datenbank.")
 
-        try:
-            root = run_nmap(targets)
-        except subprocess.CalledProcessError as e:
-            print(f"nmap fehlgeschlagen: {e.stderr}", file=sys.stderr)
-            sys.exit(1)
-        except ET.ParseError as e:
-            print(f"Ungueltige nmap-Ausgabe: {e}", file=sys.stderr)
-            sys.exit(1)
+        # --- TCP ---
+        root = scan_or_exit(targets, NMAP_OPTS, "TCP")
+        tcp = process_scan(cur, root, targets, "tcp", run_start, with_os=True)
+        # TCP-Ergebnisse sichern, bevor der UDP-Lauf beginnt: scheitert der,
+        # bleibt die Hauptarbeit trotzdem in der Datenbank.
+        conn.commit()
 
-        scanned_devices = set()
-        port_count = 0
-        fingerprint_count = 0
-        banner_os_count = 0
+        print(f"TCP: {len(tcp['devices'])} Hosts, {tcp['ports']} offene Ports, "
+              f"{tcp['scripts']} Skript-Ergebnisse.")
+        print(f"OS: {tcp['fingerprint']} per Fingerprint, "
+              f"{tcp['banner_os']} aus Service-Bannern.")
 
-        for host in root.findall("host"):
-            status = host.find("status")
-            if status is None or status.get("state") != "up":
-                continue
+        # --- UDP ---
+        root = scan_or_exit(targets, UDP_OPTS, "UDP")
+        udp = process_scan(cur, root, targets, "udp", run_start, with_os=False)
 
-            ipv4 = host.find("address[@addrtype='ipv4']")
-            if ipv4 is None:
-                continue
-
-            device_id = targets.get(ipv4.get("addr"))
-            if device_id is None:
-                continue
-
-            scanned_devices.add(device_id)
-
-            ports_elem = host.find("ports")
-            if ports_elem is not None:
-                for port_elem in ports_elem.findall("port"):
-                    if upsert_port(cur, device_id, port_elem, run_start):
-                        port_count += 1
-
-            if upsert_os_fingerprint(cur, device_id, host, run_start):
-                fingerprint_count += 1
-            elif upsert_os_from_services(cur, device_id, host, run_start):
-                banner_os_count += 1
-
-        closed = close_stale_ports(cur, scanned_devices, run_start)
+        print(f"UDP: {len(udp['devices'])} Hosts, {udp['ports']} offene Ports, "
+              f"{udp['scripts']} Skript-Ergebnisse.")
 
         finished = datetime.now(timezone.utc)
         cur.execute(
@@ -419,16 +561,18 @@ def run_deep_scan():
             SET finished_at = %s, host_count = %s, port_count = %s, ok = TRUE
             WHERE id = %s;
             """,
-            (finished, len(scanned_devices), port_count, run_id),
+            (finished, len(tcp["devices"] | udp["devices"]),
+             tcp["ports"] + udp["ports"], run_id),
         )
         conn.commit()
         completed = True
 
-        print(f"{len(scanned_devices)} Hosts, {port_count} offene Ports erfasst.")
-        print(f"OS: {fingerprint_count} per Fingerprint, "
-              f"{banner_os_count} aus Service-Bannern.")
+        closed = tcp["closed"] + udp["closed"]
+        removed = tcp["removed"] + udp["removed"]
         if closed:
             print(f"{closed} Ports wurden als 'closed' markiert.")
+        if removed:
+            print(f"{removed} veraltete Skript-Ergebnisse entfernt.")
         print(f"Deep Scan beendet, Dauer: {finished - run_start}")
 
     except Exception as e:
