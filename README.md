@@ -163,6 +163,12 @@ Am Anfang von `nmap_deep_scan.py`:
 Banner-Probes an diesem RAW/JetDirect-Port gern mit einer ausgedruckten Seite
 Zeichensalat.
 
+Der Ausschluss gilt für alle Hosts, nicht nur für Drucker. Auf 9100 lauscht
+auch der Prometheus `node_exporter` — er taucht deshalb in `ports` nicht auf.
+Das ist bewusst so: Den Drucker stattdessen per `EXCLUDE_HOSTS` auszunehmen,
+hinge an seiner IP-Adresse, und nach einem Adresswechsel druckte er beim
+nächsten Lauf wieder Zeichensalat.
+
 ### Was erfasst wird
 
 **Ports** landen in `ports`, ein Eintrag pro Gerät, Port und Protokoll.
@@ -243,7 +249,7 @@ MAILTO=""
 */15 * * * * /bin/sh -c 'set -a; . /etc/nmap_scan.env; set +a; /usr/bin/python3 /usr/local/bin/nmap_scan.py' >> /var/log/nmap_scan.log 2>&1
 
 # Deep Scan, nachts
-7 3 * * * /bin/sh -c 'set -a; . /etc/nmap_scan.env; set +a; /usr/bin/python3 /usr/local/bin/nmap_deep_scan.py' >> /var/log/nmap_deep_scan.log 2>&1
+1 3 * * * /bin/sh -c 'set -a; . /etc/nmap_scan.env; set +a; /usr/bin/python3 /usr/local/bin/nmap_deep_scan.py' >> /var/log/nmap_deep_scan.log 2>&1
 ```
 
 Drei Fallstricke, jeder davon schon einmal aufgetreten:
@@ -255,9 +261,11 @@ kommentarlos. Ein `. /etc/nmap_scan.env && python3 …` reicht nicht.
 **Nicht nach `/dev/null` umleiten.** Sonst merkt man einen Fehlschlag am
 Ausbleiben der Daten statt an der Ursache.
 
-**Die Startzeiten nicht kollidieren lassen.** Der Deep Scan braucht einige
-Minuten; startet er zur vollen Stunde, läuft ein Discovery-Scan gleichzeitig
-gegen dieselben Hosts.
+**Die Startzeiten nicht kollidieren lassen.** Der Deep Scan braucht mit TCP-
+und UDP-Lauf rund fünf Minuten (gemessen bei gut 30 Hosts). Er startet deshalb
+eine Minute nach dem Discovery-Scan um 03:00, der in Sekunden durch ist, und
+hat bis zum nächsten um 03:15 gut neun Minuten Puffer. Startet er zur vollen
+Stunde, läuft ein Discovery-Scan gleichzeitig gegen dieselben Hosts.
 
 Die Umgebungsdatei `/etc/nmap_scan.env` (Modus `0600`) enthält die
 Datenbank- und FritzBox-Zugangsdaten. Werte mit Shell-Sonderzeichen gehören
