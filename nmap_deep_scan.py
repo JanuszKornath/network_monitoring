@@ -68,7 +68,7 @@ TCP_SCRIPTS = ",".join([
 
 # NSE-Skripte im UDP-Lauf.
 UDP_SCRIPTS = ",".join([
-    "snmp-info",            # antwortet SNMP auf die Community 'public'?
+    "snmp-info",            # SNMPv3-Discovery: Engine-ID, Hersteller, Uptime
     "upnp-info",            # UPnP-Geraete und was sie ueber sich verraten
 ])
 

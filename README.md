@@ -185,7 +185,8 @@ auf fast jeden Port zu.
 
 **NSE-Ergebnisse** landen in `script_results`: Seitentitel und Server-Header
 von Web-Oberflächen, SMB-Dialekte (findet SMBv1) und Signing-Modus,
-SNMP-Systeminformationen bei Community `public`, UPnP-Angaben. Port-Skripte
+SNMP-Engine-Angaben aus der SNMPv3-Discovery (Engine-ID, Hersteller,
+Uptime; ohne Community-String), UPnP-Angaben. Port-Skripte
 hängen an ihrem Port, Host-Skripte wie die SMB-Prüfungen bekommen `port = 0`.
 Anders als `ports` beschreibt diese Tabelle nur den aktuellen Zustand: was ein
 Lauf bei einem erfolgreich gescannten Host nicht mehr findet, wird gelöscht.
@@ -239,8 +240,11 @@ FRITZ_PASSWORD='fritzbox-passwort'
 
 Beide Skripte brauchen Root. `nmap_scan.py` benötigt es für die
 ARP/MAC-Erkennung im lokalen Netz, die ICMP-Echo-Pings (`-PE`) und die SYN-Pings (`-PS`), der Deep Scan
-für `-sS`, `-sU` und `-O`. Das sind Raw-Socket-Operationen; ohne Root fällt `nmap`
-still auf einen TCP-Connect-Scan ohne MAC- und OS-Erkennung zurück.
+für `-sS`, `-sU` und `-O`. Das sind Raw-Socket-Operationen. Ohne Root fällt
+`nmap_scan.py` still auf Connect-Pings ohne ICMP und ohne MAC-Erkennung zurück;
+der Deep Scan dagegen bricht ab, weil `nmap` die Optionen ohne Root ablehnt
+("requires root privileges"). Der Lauf endet dann mit Exit-Code 1 und
+`ok = FALSE` in `deep_scan_runs`.
 
 ```
 MAILTO=""
